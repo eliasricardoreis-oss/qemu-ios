@@ -116,7 +116,6 @@ jobs:
             --disable-werror \
             --disable-capstone \
             --disable-docs \
-            --disable-tests \
             $EXTRA_FLAGS
           ninja -j$(nproc) qemu-system-arm.exe
 
