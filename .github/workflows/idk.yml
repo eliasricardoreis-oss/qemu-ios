@@ -11,17 +11,34 @@ on:
         description: 'Direct URL to .ipsw firmware (leave empty to skip IPSW download)'
         required: false
         default: 'https://secure-appldnld.apple.com/iOS6.1/091-0682.20130128.mefc4/iPhone3,1_6.1_10B144_Restore.ipsw'
+      skip_ipsw_unpack:
+        description: 'Skip unzipping the IPSW (saves time/disk in artifact)'
+        type: boolean
+        required: false
+        default: false
       ipa_urls:
         description: 'Optional: Space or comma-separated direct URLs to decrypted .ipa files'
         required: false
         default: 'https://download1528.mediafire.com/whuhsa7kubcgQfVCEHPR15Idv9bcGIan0-k4v0ZEYN_JoLIuhIzr75LsYFm_w-1wkvLuYiD5gLGT0lqvR3VAzZDfDMiJjWmrXpG3vZGpSgu4-oXH5tnkv7AhE5JJM6To2ks9h2vTiV9k4nL-qUSJ-oBzRXCn6TgGwmal4J9lKjsH2hFp/2hwhko0jz1egjon/ROBLOX+2.2.2+%28Decrypted%29.ipa'
+      extract_apps:
+        description: 'Extract Payload/*.app from downloaded IPAs into dist/preinstalled_apps/'
+        type: boolean
+        required: false
+        default: true
+      check_cryptid:
+        description: 'Scan extracted .app binaries for Mach-O cryptid (0 = decrypted, 1 = encrypted)'
+        type: boolean
+        required: false
+        default: true
+      enable_debug:
+        description: 'Compile QEMU with debug symbols (--enable-debug)'
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   build-windows:
     runs-on: windows-latest
-    defaults:
-      run:
-        shell: msys2 {0}
 
     steps:
       - name: Enable Git longpaths on Windows runner
@@ -37,6 +54,7 @@ jobs:
           submodules: false
 
       - name: Init essential submodules only (skipping huge roms/edk2)
+        shell: bash
         run: |
           git config --global core.longpaths true
           git submodule update --init --depth 1 --jobs 4 dtc || true
@@ -82,9 +100,17 @@ jobs:
             mingw-w64-x86_64-libslirp
 
       - name: Configure and compile qemu-system-arm
+        shell: msys2 {0}
+        env:
+          ENABLE_DEBUG: ${{ inputs.enable_debug }}
         run: |
           mkdir -p build
           cd build
+          EXTRA_FLAGS=""
+          if [ "$ENABLE_DEBUG" = "true" ]; then
+            EXTRA_FLAGS="--enable-debug"
+            echo "Debug symbols enabled."
+          fi
           ../configure \
             --target-list=arm-softmmu \
             --enable-sdl \
@@ -92,34 +118,45 @@ jobs:
             --disable-werror \
             --disable-capstone \
             --disable-docs \
-            --disable-tests
+            --disable-tests \
+            $EXTRA_FLAGS
           ninja -j$(nproc) qemu-system-arm.exe
 
       - name: Bundle QEMU binary, MinGW DLLs, and NAND helper
+        shell: msys2 {0}
         run: |
-          mkdir -p dist/ipas dist/ipsw dist/nand-tools
+          mkdir -p dist/ipas dist/ipsw dist/nand-tools dist/preinstalled_apps/Applications
           cp build/qemu-system-arm.exe dist/
           ldd dist/qemu-system-arm.exe | grep '/mingw64/bin/' | awk '{print $3}' | xargs -I '{}' cp -v '{}' dist/
           cp -r nand-tools/* dist/nand-tools/
 
-      - name: Download and unpack IPSW firmware
+      - name: Download and optionally unpack IPSW firmware
+        shell: msys2 {0}
         env:
           IPSW_URL: ${{ inputs.ipsw_url }}
+          SKIP_UNPACK: ${{ inputs.skip_ipsw_unpack }}
         run: |
           if [ -n "$IPSW_URL" ]; then
             echo "Downloading IPSW from $IPSW_URL..."
             IPSW_FILE="dist/ipsw/firmware.ipsw"
             curl -fL --retry 3 --retry-delay 5 "$IPSW_URL" -o "$IPSW_FILE"
-            echo "Unpacking IPSW archive..."
-            unzip -q -o "$IPSW_FILE" -d dist/ipsw/unpacked/
-            ls -lh dist/ipsw/ dist/ipsw/unpacked/
+            if [ "$SKIP_UNPACK" != "true" ]; then
+              echo "Unpacking IPSW archive..."
+              unzip -q -o "$IPSW_FILE" -d dist/ipsw/unpacked/
+              ls -lh dist/ipsw/ dist/ipsw/unpacked/
+            else
+              echo "Skipping IPSW unpack as requested."
+              ls -lh dist/ipsw/
+            fi
           else
             echo "No IPSW URL provided; skipping download."
           fi
 
-      - name: Download and validate optional decrypted IPAs
+      - name: Download, validate, and optionally extract IPAs
+        shell: msys2 {0}
         env:
           IPA_URLS: ${{ inputs.ipa_urls }}
+          EXTRACT_APPS: ${{ inputs.extract_apps }}
         run: |
           if [ -n "$IPA_URLS" ]; then
             URLS=$(echo "$IPA_URLS" | tr ',' ' ')
@@ -134,13 +171,109 @@ jobs:
               curl -fL --retry 3 "$URL" -o "$OUT_PATH"
               echo "Validating ZIP integrity for ${FILENAME}..."
               unzip -t -q "$OUT_PATH"
+              if [ "$EXTRACT_APPS" = "true" ]; then
+                echo "Extracting Payload/*.app from ${FILENAME}..."
+                TMP_DIR=$(mktemp -d)
+                unzip -q -o "$OUT_PATH" "Payload/*.app/*" -d "$TMP_DIR" || true
+                if [ -d "$TMP_DIR/Payload" ]; then
+                  cp -r "$TMP_DIR/Payload/"*.app dist/preinstalled_apps/Applications/ 2>/dev/null || true
+                fi
+                rm -rf "$TMP_DIR"
+              fi
               IDX=$((IDX + 1))
             done
           else
             echo "No IPA URLs provided; skipping download."
           fi
 
+      - name: Check Mach-O cryptid of extracted .app binaries
+        shell: msys2 {0}
+        if: inputs.check_cryptid == true && inputs.extract_apps == true
+        run: |
+          python3 - << 'EOF' | tee dist/ipa_report.txt
+          import os, struct, plistlib
+
+          apps_dir = "dist/preinstalled_apps/Applications"
+          if not os.path.isdir(apps_dir):
+              print("No extracted apps directory found.")
+              raise SystemExit(0)
+
+          def check_macho_cryptid(path):
+              with open(path, "rb") as f:
+                  data = f.read()
+              if len(data) < 32:
+                  return "too_small"
+              magic = struct.unpack("<I", data[:4])[0]
+              slices = []
+              if magic in (0xCAFEBABE, 0xBEBAFECA):
+                  # Fat binary
+                  nfat = struct.unpack(">I", data[4:8])[0]
+                  for i in range(nfat):
+                      off = 8 + i * 20
+                      if off + 20 > len(data):
+                          break
+                      cputype, cpusub, offset, size, align = struct.unpack(">IIIII", data[off:off+20])
+                      slices.append((f"arch_{cputype}", offset))
+              else:
+                  slices.append(("single", 0))
+
+              results = []
+              for arch, base in slices:
+                  if base + 32 > len(data):
+                      continue
+                  m = struct.unpack("<I", data[base:base+4])[0]
+                  if m == 0xFEEDFACE:  # 32-bit LE
+                      ncmds, sizeofcmds = struct.unpack("<II", data[base+16:base+24])
+                      pos = base + 28
+                  elif m == 0xFEEDFACF:  # 64-bit LE
+                      ncmds, sizeofcmds = struct.unpack("<II", data[base+16:base+24])
+                      pos = base + 32
+                  else:
+                      results.append(f"{arch}:unknown_magic(0x{m:x})")
+                      continue
+                  found = False
+                  for _ in range(ncmds):
+                      if pos + 8 > len(data):
+                          break
+                      cmd, cmdsize = struct.unpack("<II", data[pos:pos+8])
+                      if cmd in (0x21, 0x2C) and pos + 20 <= len(data):
+                          # LC_ENCRYPTION_INFO (0x21) / LC_ENCRYPTION_INFO_64 (0x2C)
+                          cryptid = struct.unpack("<I", data[pos+16:pos+20])[0]
+                          status = "DECRYPTED" if cryptid == 0 else "ENCRYPTED"
+                          results.append(f"{arch}:cryptid={cryptid}({status})")
+                          found = True
+                      pos += cmdsize
+                  if not found:
+                      results.append(f"{arch}:no_LC_ENCRYPTION_INFO")
+              return ", ".join(results) if results else "no_slices"
+
+          entries = sorted(e for e in os.listdir(apps_dir) if e.endswith(".app"))
+          if not entries:
+              print("No .app bundles extracted.")
+          for app in entries:
+              app_path = os.path.join(apps_dir, app)
+              plist_path = os.path.join(app_path, "Info.plist")
+              exe = None
+              if os.path.isfile(plist_path):
+                  try:
+                      with open(plist_path, "rb") as pf:
+                          info = plistlib.load(pf)
+                      exe = info.get("CFBundleExecutable")
+                  except Exception as ex:
+                      print(f"[{app}] Failed to read Info.plist: {ex}")
+              if not exe:
+                  print(f"[{app}] CFBundleExecutable not found.")
+                  continue
+              exe_path = os.path.join(app_path, exe)
+              if not os.path.isfile(exe_path):
+                  print(f"[{app}] Executable '{exe}' missing.")
+                  continue
+              res = check_macho_cryptid(exe_path)
+              print(f"[{app}] Executable='{exe}' -> {res}")
+          EOF
+
       - name: Create local NAND IPA injector script
+        shell: msys2 {0}
         run: |
           cat << 'EOF' > dist/inject_ipas.bat
           @echo off
@@ -153,13 +286,34 @@ jobs:
           echo Bundled IPAs in dist\ipas\:
           dir /b ipas\*.ipa 2>nul || echo (none)
           echo.
+          echo Pre-extracted .app bundles in dist\preinstalled_apps\Applications\:
+          dir /b preinstalled_apps\Applications\*.app 2>nul || echo (none)
+          echo.
           echo Unpacked IPSW files in dist\ipsw\unpacked\:
           dir /b ipsw\unpacked 2>nul || echo (none)
           echo.
-          echo Note: Copy extracted .app folders from ipas\*.ipa into your mounted HFS+ user partition under /Applications/
-          echo and rebuild .page files using nand-tools\generate_nand.py, then run uicache in the iPod serial console.
+          echo Note: Copy extracted .app folders into your mounted HFS+ user partition under /Applications/
+          echo and rebuild .page files using nand-tools\generate_nand.py, then run uicache in the serial console.
           pause
           EOF
+
+      - name: Write build summary
+        shell: msys2 {0}
+        run: |
+          {
+            echo "## Build Summary (qemu-ios Win64)"
+            echo ""
+            echo "### Main Files"
+            ls -lh dist/qemu-system-arm.exe 2>/dev/null || echo "- qemu-system-arm.exe missing"
+            echo ""
+            echo "### IPSW"
+            du -sh dist/ipsw 2>/dev/null || echo "- skipped"
+            echo ""
+            echo "### IPAs & CryptID Report"
+            echo '```text'
+            cat dist/ipa_report.txt 2>/dev/null || echo "(no report generated)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Windows build artifact
         uses: actions/upload-artifact@v4
