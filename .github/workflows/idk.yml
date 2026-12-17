@@ -24,18 +24,39 @@ jobs:
         shell: msys2 {0}
 
     steps:
-      - name: Checkout samhenrigold/qemu-ios
+      - name: Enable Git longpaths on Windows runner
+        shell: pwsh
+        run: git config --system core.longpaths true
+
+      - name: Checkout samhenrigold/qemu-ios (shallow + selective submodules)
         uses: actions/checkout@v4
         with:
           repository: samhenrigold/qemu-ios
           ref: ${{ inputs.branch || 'main' }}
-          submodules: recursive
+          fetch-depth: 1
+          submodules: false
 
-      - name: Checkout devos50 NAND helper scripts (for offline cs0-cs3 IPA injection)
+      - name: Init essential submodules only (skipping huge roms/edk2)
+        run: |
+          git config --global core.longpaths true
+          git submodule update --init --depth 1 --jobs 4 dtc || true
+          for sub in $(git config --file .gitmodules --get-regexp path | awk '{print $2}'); do
+            case "$sub" in
+              roms/edk2*|roms/qemu-palcode*|roms/skiboot*|roms/u-boot*|roms/opensbi*|roms/SLOF*)
+                echo "Skipping heavy/unneeded submodule: $sub"
+                ;;
+              *)
+                git submodule update --init --depth 1 --jobs 4 "$sub" || true
+                ;;
+            esac
+          done
+
+      - name: Checkout devos50 NAND helper scripts (shallow)
         uses: actions/checkout@v4
         with:
           repository: devos50/qemu-ios-generate-nand
           path: nand-tools
+          fetch-depth: 1
 
       - name: Setup MSYS2 (MINGW64)
         uses: msys2/setup-msys2@v2
@@ -72,7 +93,7 @@ jobs:
             --disable-capstone \
             --disable-docs \
             --disable-tests
-          ninja qemu-system-arm.exe
+          ninja -j$(nproc) qemu-system-arm.exe
 
       - name: Bundle QEMU binary, MinGW DLLs, and NAND helper
         run: |
