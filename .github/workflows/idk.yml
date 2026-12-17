@@ -84,7 +84,6 @@ jobs:
           install: >-
             base-devel
             git
-            curl
             unzip
             python
             python-pip
@@ -97,7 +96,6 @@ jobs:
             mingw-w64-x86_64-SDL2
             mingw-w64-x86_64-openssl
             mingw-w64-x86_64-ffmpeg
-            mingw-w64-x86_64-libslirp
 
       - name: Configure and compile qemu-system-arm
         shell: msys2 {0}
@@ -114,7 +112,7 @@ jobs:
           ../configure \
             --target-list=arm-softmmu \
             --enable-sdl \
-            --enable-slirp \
+            --disable-slirp \
             --disable-werror \
             --disable-capstone \
             --disable-docs \
@@ -206,7 +204,6 @@ jobs:
               magic = struct.unpack("<I", data[:4])[0]
               slices = []
               if magic in (0xCAFEBABE, 0xBEBAFECA):
-                  # Fat binary
                   nfat = struct.unpack(">I", data[4:8])[0]
                   for i in range(nfat):
                       off = 8 + i * 20
@@ -222,10 +219,10 @@ jobs:
                   if base + 32 > len(data):
                       continue
                   m = struct.unpack("<I", data[base:base+4])[0]
-                  if m == 0xFEEDFACE:  # 32-bit LE
+                  if m == 0xFEEDFACE:
                       ncmds, sizeofcmds = struct.unpack("<II", data[base+16:base+24])
                       pos = base + 28
-                  elif m == 0xFEEDFACF:  # 64-bit LE
+                  elif m == 0xFEEDFACF:
                       ncmds, sizeofcmds = struct.unpack("<II", data[base+16:base+24])
                       pos = base + 32
                   else:
@@ -237,7 +234,6 @@ jobs:
                           break
                       cmd, cmdsize = struct.unpack("<II", data[pos:pos+8])
                       if cmd in (0x21, 0x2C) and pos + 20 <= len(data):
-                          # LC_ENCRYPTION_INFO (0x21) / LC_ENCRYPTION_INFO_64 (0x2C)
                           cryptid = struct.unpack("<I", data[pos+16:pos+20])[0]
                           status = "DECRYPTED" if cryptid == 0 else "ENCRYPTED"
                           results.append(f"{arch}:cryptid={cryptid}({status})")
@@ -292,7 +288,7 @@ jobs:
           echo Unpacked IPSW files in dist\ipsw\unpacked\:
           dir /b ipsw\unpacked 2>nul || echo (none)
           echo.
-          echo Note: Copy extracted .app folders into your mounted HFS+ user partition under /Applications/
+          echo Note: Copy extracted .app folders from ipas\*.ipa into your mounted HFS+ user partition under /Applications/
           echo and rebuild .page files using nand-tools\generate_nand.py, then run uicache in the serial console.
           pause
           EOF
