@@ -1,0 +1,147 @@
+name: Build samhenrigold/qemu-ios (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch or commit in samhenrigold/qemu-ios'
+        required: true
+        default: 'main'
+      ipsw_url:
+        description: 'Direct URL to .ipsw firmware (leave empty to skip IPSW download)'
+        required: false
+        default: 'https://secure-appldnld.apple.com/iOS6.1/091-0682.20130128.mefc4/iPhone3,1_6.1_10B144_Restore.ipsw'
+      ipa_urls:
+        description: 'Optional: Space or comma-separated direct URLs to decrypted .ipa files'
+        required: false
+        default: 'https://download1528.mediafire.com/whuhsa7kubcgQfVCEHPR15Idv9bcGIan0-k4v0ZEYN_JoLIuhIzr75LsYFm_w-1wkvLuYiD5gLGT0lqvR3VAzZDfDMiJjWmrXpG3vZGpSgu4-oXH5tnkv7AhE5JJM6To2ks9h2vTiV9k4nL-qUSJ-oBzRXCn6TgGwmal4J9lKjsH2hFp/2hwhko0jz1egjon/ROBLOX+2.2.2+%28Decrypted%29.ipa'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout samhenrigold/qemu-ios
+        uses: actions/checkout@v4
+        with:
+          repository: samhenrigold/qemu-ios
+          ref: ${{ inputs.branch || 'main' }}
+          submodules: recursive
+
+      - name: Checkout devos50 NAND helper scripts (for offline cs0-cs3 IPA injection)
+        uses: actions/checkout@v4
+        with:
+          repository: devos50/qemu-ios-generate-nand
+          path: nand-tools
+
+      - name: Setup MSYS2 (MINGW64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            base-devel
+            git
+            curl
+            unzip
+            python
+            python-pip
+            python-setuptools
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkg-config
+            mingw-w64-x86_64-glib2
+            mingw-w64-x86_64-pixman
+            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-ffmpeg
+            mingw-w64-x86_64-libslirp
+
+      - name: Configure and compile qemu-system-arm
+        run: |
+          mkdir -p build
+          cd build
+          ../configure \
+            --target-list=arm-softmmu \
+            --enable-sdl \
+            --enable-slirp \
+            --disable-werror \
+            --disable-capstone \
+            --disable-docs \
+            --disable-tests
+          ninja qemu-system-arm.exe
+
+      - name: Bundle QEMU binary, MinGW DLLs, and NAND helper
+        run: |
+          mkdir -p dist/ipas dist/ipsw dist/nand-tools
+          cp build/qemu-system-arm.exe dist/
+          ldd dist/qemu-system-arm.exe | grep '/mingw64/bin/' | awk '{print $3}' | xargs -I '{}' cp -v '{}' dist/
+          cp -r nand-tools/* dist/nand-tools/
+
+      - name: Download and unpack IPSW firmware
+        env:
+          IPSW_URL: ${{ inputs.ipsw_url }}
+        run: |
+          if [ -n "$IPSW_URL" ]; then
+            echo "Downloading IPSW from $IPSW_URL..."
+            IPSW_FILE="dist/ipsw/firmware.ipsw"
+            curl -fL --retry 3 --retry-delay 5 "$IPSW_URL" -o "$IPSW_FILE"
+            echo "Unpacking IPSW archive..."
+            unzip -q -o "$IPSW_FILE" -d dist/ipsw/unpacked/
+            ls -lh dist/ipsw/ dist/ipsw/unpacked/
+          else
+            echo "No IPSW URL provided; skipping download."
+          fi
+
+      - name: Download and validate optional decrypted IPAs
+        env:
+          IPA_URLS: ${{ inputs.ipa_urls }}
+        run: |
+          if [ -n "$IPA_URLS" ]; then
+            URLS=$(echo "$IPA_URLS" | tr ',' ' ')
+            IDX=1
+            for URL in $URLS; do
+              echo "Downloading $URL..."
+              FILENAME=$(basename "${URL%%\?*}")
+              if [[ "$FILENAME" != *.ipa ]]; then
+                FILENAME="app_${IDX}.ipa"
+              fi
+              OUT_PATH="dist/ipas/${FILENAME}"
+              curl -fL --retry 3 "$URL" -o "$OUT_PATH"
+              echo "Validating ZIP integrity for ${FILENAME}..."
+              unzip -t -q "$OUT_PATH"
+              IDX=$((IDX + 1))
+            done
+          else
+            echo "No IPA URLs provided; skipping download."
+          fi
+
+      - name: Create local NAND IPA injector script
+        run: |
+          cat << 'EOF' > dist/inject_ipas.bat
+          @echo off
+          setlocal
+          if "%~1"=="" (
+            echo Usage: inject_ipas.bat "C:\path\to\your\nand_folder"
+            echo Make sure your NAND folder contains cs0, cs1, cs2, cs3 (or cs4) and disk.img (or extract it first).
+            exit /b 1
+          )
+          echo Bundled IPAs in dist\ipas\:
+          dir /b ipas\*.ipa 2>nul || echo (none)
+          echo.
+          echo Unpacked IPSW files in dist\ipsw\unpacked\:
+          dir /b ipsw\unpacked 2>nul || echo (none)
+          echo.
+          echo Note: Copy extracted .app folders from ipas\*.ipa into your mounted HFS+ user partition under /Applications/
+          echo and rebuild .page files using nand-tools\generate_nand.py, then run uicache in the iPod serial console.
+          pause
+          EOF
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: samhenrigold-qemu-ios-win64
+          path: dist/
